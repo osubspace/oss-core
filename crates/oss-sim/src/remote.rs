@@ -14,6 +14,9 @@ use crate::world::{Event, World, move_axis};
 const MAX_EXTRAPOLATION: u32 = 100;
 /// Ticks over which a small correction is blended in (Continuum uses 200 ms).
 const LERP_TICKS: u32 = 20;
+/// Longest a correction is blended in over (400 ms): reports further apart than
+/// this are from a ship the zone has all but stopped sending.
+const MAX_LERP_TICKS: u32 = 40;
 /// Corrections of four tiles or more on either axis jump instead of gliding.
 const SNAP_DISTANCE: i64 = 64 * POS_SCALE;
 /// A remote ship not heard from for this long (2 s) is hidden until its next report:
@@ -164,6 +167,12 @@ impl World {
         let since_stamp = age_ticks.saturating_sub(latency_ticks);
         let longest_hide = death_hide(self.settings.enter_delay);
         let ship = &mut self.ships[index];
+        // How far apart this report and the last were, by their stamps less the
+        // upload time, as silence is counted. A full report's stamp is the
+        // zone's, a batched one's the sender's, so beside each other the two
+        // differ by about the latency byte; under 200 ms that is lost in the
+        // floor below.
+        let gap = tick.wrapping_sub(since_stamp).wrapping_sub(ship.heard_tick) as i32;
         ship.heard_tick = tick.wrapping_sub(since_stamp);
         ship.rotation = (st.direction as u32 % 40) * 1000;
         // A respawn time further ahead than any hide is from a clock that has since
@@ -202,12 +211,19 @@ impl World {
             ship.prev_pos = pos;
             ship.lerp_ticks = 0;
         } else {
-            // Close: glide the difference in over the next 200 ms.
+            // Close: glide the difference in over the next 200 ms, as the original
+            // client does (nullspace `OnPositionPacket`, MIT), or for as long as
+            // the reports are apart when that is longer, up to 400 ms. A zone
+            // can send a ship far from you less often, one report in three, and
+            // gliding 200 ms of every 300 drew it as a lurch three times a second:
+            // drifting, then pulled 20 to 35 px. This goes beyond the original,
+            // whose ships that far out are off its screen.
+            let n = (gap.max(0) as u32).clamp(LERP_TICKS, MAX_LERP_TICKS);
             ship.lerp = Vel {
-                x: (dx / LERP_TICKS as i64) as i32,
-                y: (dy / LERP_TICKS as i64) as i32,
+                x: (dx / n as i64) as i32,
+                y: (dy / n as i64) as i32,
             };
-            ship.lerp_ticks = LERP_TICKS;
+            ship.lerp_ticks = n;
         }
         ship.toggles = st.toggles;
         ship.bounty = st.bounty;
@@ -520,6 +536,48 @@ mod tests {
         assert!(bounced, "the glide reaches the wall");
         assert!(w.ships[i].lerp.x < 0, "and is reflected by it");
         assert!(w.ships[i].pos.pixels().x < 8320);
+    }
+
+    /// A correction glides for 200 ms, or for as long as the reports are apart
+    /// when they are further apart than that, up to 400 ms; it still lands where
+    /// the report said.
+    #[test]
+    fn a_correction_glides_for_as_long_as_the_reports_are_apart() {
+        let mut w = world();
+        let i = w.add_remote_ship(7, 0, 1);
+        let at = |x| RemoteState {
+            x,
+            y: 8000,
+            ..Default::default()
+        };
+        w.set_remote_state(i, &at(8000), 0);
+        let mut x = 8000;
+        for (apart, glide) in [(11, 20), (33, 33), (20, 20), (100, 40)] {
+            for _ in 0..apart {
+                w.step(&[]);
+            }
+            x += 10;
+            w.set_remote_state(i, &at(x), 0);
+            assert_eq!(w.ships[i].lerp_ticks, glide, "{apart} ticks apart");
+        }
+        for _ in 0..40 {
+            w.step(&[]);
+        }
+        assert_eq!(w.ships[i].pos.pixels().x, x);
+        // A report stamped before the last glides for 200 ms, as any other.
+        w.set_remote_state(i, &at(x + 10), 30);
+        assert_eq!(w.ships[i].lerp_ticks, LERP_TICKS);
+        // Apart by the stamps less the upload time: 40 ticks on, 15 old of
+        // which 5 the upload, is 30 after the last.
+        for _ in 0..10 {
+            w.step(&[]);
+        }
+        w.set_remote_state(i, &at(x), 0);
+        for _ in 0..40 {
+            w.step(&[]);
+        }
+        w.place_remote(i, &at(x + 10), 15, 5);
+        assert_eq!(w.ships[i].lerp_ticks, 30);
     }
 
     #[test]
