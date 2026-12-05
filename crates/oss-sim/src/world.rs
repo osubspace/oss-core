@@ -118,7 +118,9 @@ pub enum Event {
         y: u16,
         prize: i32,
     },
-    /// Doors changed state (new door seed applied).
+    /// A new door seed opened or closed at least one door. A seed that leaves
+    /// every door as it was raises nothing, so a consumer that redraws the map
+    /// for this does so only when the map changed.
     DoorsChanged {
         seed: u8,
     },
@@ -244,16 +246,22 @@ impl World {
 
     /// Applies a door seed: door type `k` (tile `162 + k`) is closed when bit `k` is
     /// set, open otherwise. A door closing on a ship sends that ship back to spawn.
-    pub fn apply_door_seed(&mut self, seed: u8) {
+    ///
+    /// Returns whether any door tile changed.
+    pub fn apply_door_seed(&mut self, seed: u8) -> bool {
+        let mut changed = false;
         for i in 0..self.doors.len() {
             let (x, y, id) = self.doors[i];
             let closed = seed & (1 << (id - tile::FIRST_DOOR)) != 0;
             let was = self.map.get(x, y);
-            self.map.set(x, y, if closed { id } else { tile::FLAG });
+            let now = if closed { id } else { tile::FLAG };
+            changed |= was != now;
+            self.map.set(x, y, now);
             if closed && was == tile::FLAG {
                 self.evict_ships_from(x, y);
             }
         }
+        changed
     }
 
     /// Sends any ship overlapping tile (x, y) back to spawn.
@@ -328,8 +336,8 @@ impl World {
             seed = self.next_door_seed();
             self.last_door_tick = self.last_door_tick.wrapping_add(delay);
         }
-        self.apply_door_seed(seed);
-        Some(Event::DoorsChanged { seed })
+        self.apply_door_seed(seed)
+            .then_some(Event::DoorsChanged { seed })
     }
 
     /// Draws the next door seed for the arena's `DoorMode`.

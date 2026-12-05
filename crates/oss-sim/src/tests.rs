@@ -718,13 +718,41 @@ fn door_changes_come_from_the_shared_generator() {
     assert_eq!(changes, expected);
 }
 
+/// Doors that are fixed (`DoorMode` 0 or above) on a timer of one tick report a
+/// change once, when they first leave the map's closed tiles, and then never
+/// again: nothing on the map moves, so there is nothing for anyone to redraw.
+#[test]
+fn fixed_doors_report_a_change_only_when_one_happens() {
+    for (mode, first) in [(0, 1), (0x55, 1), (255, 0)] {
+        let mut w = all_doors_world(mode, 1);
+        let mut changes = 0;
+        for _ in 0..300 {
+            changes += w
+                .step(&[])
+                .iter()
+                .filter(|e| matches!(e, Event::DoorsChanged { .. }))
+                .count();
+        }
+        // 255 closes every door, which is how the map already has them.
+        assert_eq!(changes, first, "mode {mode}");
+    }
+    // A seed that does move a door is still reported, and applying it again is not.
+    let mut w = all_doors_world(0, 1000);
+    assert!(w.apply_door_seed(0x0F));
+    assert!(!w.apply_door_seed(0x0F));
+    assert!(w.apply_door_seed(0xF0));
+}
+
 #[test]
 fn bad_door_timestamp_does_not_stall() {
     let mut w = all_doors_world(-1, 1);
     w.tick = 0x7fff_0000;
     let start = std::time::Instant::now();
-    assert!(w.sync_doors(5, 0).is_some());
+    // No event is asserted: the seed this lands on closes every door, which is
+    // how the map already has them, so nothing changed and nothing is reported.
+    w.sync_doors(5, 0);
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(door_tiles(&w), (162..=169).collect::<Vec<u8>>());
     // A timestamp in the future just waits.
     let mut w = all_doors_world(-1, 10);
     w.tick = 100;
