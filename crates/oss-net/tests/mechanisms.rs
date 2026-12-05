@@ -653,15 +653,22 @@ struct Scripted {
     tag: u8,
     polls: u8,
     answered: bool,
+    /// The wait it asks for, if one of its own.
+    wait: Option<u64>,
     log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Scripted {
     fn boxed(tag: u8, log: &Arc<Mutex<Vec<String>>>) -> Box<dyn Handshake> {
+        Self::waiting(tag, None, log)
+    }
+
+    fn waiting(tag: u8, wait: Option<u64>, log: &Arc<Mutex<Vec<String>>>) -> Box<dyn Handshake> {
         Box::new(Self {
             tag,
             polls: 0,
             answered: false,
+            wait,
             log: log.clone(),
         })
     }
@@ -693,6 +700,9 @@ impl Handshake for Scripted {
     }
     fn answered(&self) -> bool {
         self.answered
+    }
+    fn answer_within_ms(&self) -> Option<u64> {
+        self.wait
     }
     fn abandon(&mut self, _now: u64, out: &mut Vec<Vec<u8>>) {
         self.log
@@ -814,6 +824,150 @@ fn the_ladder_steps_down_at_once_on_a_recognised_answer() {
     let step = ladder.on_datagram(12, &say(b's', 2), &mut out);
     assert!(matches!(step, Step::StepDown(_)), "{step:?}");
     assert_eq!(*log.lock().unwrap(), ["abandon 0", "abandon 1"]);
+}
+
+/// A rung that asks for a wait of its own is given it, longer or shorter than
+/// the ladder's; the rungs that do not ask keep the ladder's.
+#[test]
+fn a_rung_is_given_the_wait_it_asks_for() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut ladder = Ladder::new(
+        100,
+        vec![
+            (
+                id("rung0@example.org"),
+                Era::Modern,
+                Scripted::waiting(0, Some(400), &log),
+            ),
+            (
+                id("rung1@example.org"),
+                Era::Modern,
+                Scripted::boxed(1, &log),
+            ),
+            (
+                id("rung2@example.org"),
+                Era::Modern,
+                Scripted::waiting(2, Some(30), &log),
+            ),
+            (
+                id("rung3@example.org"),
+                Era::Modern,
+                Scripted::boxed(3, &log),
+            ),
+        ],
+    )
+    .unwrap();
+    let progress = ladder.progress();
+    let mut out = Vec::new();
+    ladder.poll(0, &mut out);
+    assert_eq!(ladder.answer_within_ms(), Some(400));
+    // Past the ladder's 100 ms, inside the rung's own 400.
+    for now in [100, 250, 399] {
+        ladder.poll(now, &mut out);
+        assert_eq!(progress.current().as_str(), "rung0@example.org", "at {now}");
+    }
+    ladder.poll(400, &mut out);
+    assert_eq!(progress.current().as_str(), "rung1@example.org");
+    // The ladder's own wait, from rung 1's first poll.
+    ladder.poll(410, &mut out);
+    ladder.poll(509, &mut out);
+    assert_eq!(progress.current().as_str(), "rung1@example.org");
+    ladder.poll(510, &mut out);
+    assert_eq!(progress.current().as_str(), "rung2@example.org");
+    // A shorter one is kept to as well.
+    ladder.poll(520, &mut out);
+    ladder.poll(550, &mut out);
+    assert_eq!(progress.current().as_str(), "rung3@example.org");
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["abandon 0", "abandon 1", "abandon 2"]
+    );
+}
+
+/// A `Fallback` gives its first rung the wait it asks for, too.
+#[test]
+fn a_fallback_gives_its_first_rung_the_wait_it_asks_for() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut fallback = Fallback::new(
+        Scripted::waiting(0, Some(400), &log),
+        Scripted::boxed(1, &log),
+        100,
+    );
+    let mut out = Vec::new();
+    fallback.poll(0, &mut out);
+    fallback.poll(399, &mut out);
+    assert!(!fallback.on_secondary());
+    fallback.poll(400, &mut out);
+    assert!(fallback.on_secondary());
+}
+
+/// Kept to a mechanism the zone has answered before: that rung, and those
+/// after it, are never left on the clock however long the answer takes; the
+/// rungs before it still are. A rung answered in a mechanism it does not speak
+/// still steps down.
+#[test]
+fn a_kept_rung_is_never_left_on_the_clock() {
+    let (ladder, log) = ladder_of(3, 100);
+    let mut ladder = ladder.keep_from(&id("rung1@example.org"));
+    let progress = ladder.progress();
+    let mut out = Vec::new();
+    ladder.poll(0, &mut out);
+    ladder.poll(100, &mut out);
+    assert_eq!(progress.current().as_str(), "rung1@example.org");
+    for now in [110, 210, 1_000, 60_000] {
+        assert!(matches!(ladder.poll(now, &mut out), Step::Pending));
+        assert_eq!(progress.current().as_str(), "rung1@example.org", "at {now}");
+    }
+    ladder.on_datagram(60_010, &say(b's', 1), &mut out);
+    assert_eq!(progress.current().as_str(), "rung2@example.org");
+    assert_eq!(*log.lock().unwrap(), ["abandon 0", "abandon 1"]);
+}
+
+/// Kept to a mechanism that is not on the ladder: nothing changes.
+#[test]
+fn keeping_to_a_mechanism_not_on_the_ladder_changes_nothing() {
+    let (ladder, _log) = ladder_of(3, 100);
+    let mut ladder = ladder.keep_from(&id("elsewhere@example.org"));
+    let progress = ladder.progress();
+    let mut out = Vec::new();
+    ladder.poll(0, &mut out);
+    ladder.poll(100, &mut out);
+    ladder.poll(110, &mut out);
+    ladder.poll(210, &mut out);
+    assert_eq!(progress.current().as_str(), "rung2@example.org");
+}
+
+/// A mechanism the zone answered before, given in the context, is kept to by
+/// the automatic ladder a policy builds: the rungs above it still step down
+/// on silence, it does not.
+#[test]
+fn a_mechanism_answered_before_is_kept_to_by_the_policys_ladder() {
+    let mut registry = MechanismRegistry::new();
+    let (vie, opensec) = (Mechanism::STRENGTH_VIE, Mechanism::STRENGTH_OPENSEC);
+    for (name, display, strength) in [
+        ("high@example.org", "High", opensec),
+        ("mid@example.org", "Mid", (vie + opensec) / 2),
+    ] {
+        registry
+            .register(dummy_at(name, display, strength, Selection::Automatic))
+            .unwrap();
+    }
+    registry.register(Mechanism::vie()).unwrap();
+    let ctx = ClientContext::new(7).answered_before(id("mid@example.org"));
+    let mut ladder = MechanismPolicy::automatic(&registry)
+        .client_handshake(&registry, &ctx, 100)
+        .unwrap();
+    let progress = ladder.progress();
+    let rungs: Vec<&str> = progress.rungs().map(MechanismId::as_str).collect();
+    assert_eq!(rungs, ["high@example.org", "mid@example.org", "vie"]);
+    let mut out = Vec::new();
+    ladder.poll(0, &mut out);
+    ladder.poll(100, &mut out);
+    assert_eq!(progress.current().as_str(), "mid@example.org");
+    for now in [110, 1_000, 9_000] {
+        ladder.poll(now, &mut out);
+    }
+    assert_eq!(progress.current().as_str(), "mid@example.org");
 }
 
 /// A two-rung ladder and a `Fallback` are the same thing: given the same

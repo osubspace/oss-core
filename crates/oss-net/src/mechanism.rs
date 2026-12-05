@@ -293,13 +293,18 @@ pub struct ClientContext {
     /// The OpenSec identity to offer this zone, if any.
     #[cfg(feature = "opensec")]
     pub identity: Option<IdentityKey>,
+    /// A mechanism this zone has answered before. An automatic ladder does not
+    /// step below it on the clock: lost datagrams on the way to a zone known
+    /// to speak it are not taken for a zone that does not.
+    pub answered_before: Option<MechanismId>,
 }
 
 impl fmt::Debug for ClientContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("ClientContext");
         d.field("seed", &self.seed)
-            .field("pinned", &self.pinned.as_ref().map(|(id, _)| id));
+            .field("pinned", &self.pinned.as_ref().map(|(id, _)| id))
+            .field("answered_before", &self.answered_before);
         #[cfg(feature = "opensec")]
         d.field("identity", &self.identity.is_some());
         d.finish()
@@ -327,6 +332,14 @@ impl ClientContext {
     #[cfg(feature = "opensec")]
     pub fn identity(mut self, identity: IdentityKey) -> Self {
         self.identity = Some(identity);
+        self
+    }
+
+    /// This zone has answered `mechanism` before: an automatic ladder does not
+    /// step below it for want of an answer. A rung that is answered in a
+    /// mechanism it does not speak still steps down.
+    pub fn answered_before(mut self, mechanism: MechanismId) -> Self {
+        self.answered_before = Some(mechanism);
         self
     }
 
@@ -886,6 +899,9 @@ impl MechanismPolicy {
     /// **A key on record means that mechanism and nothing else**, whatever the
     /// order says: the ladder then has the one rung, so it cannot be walked
     /// down. Mechanisms with no client half are skipped.
+    ///
+    /// **A mechanism the zone has answered before is kept to**: the ladder
+    /// does not step below it on the clock (see [`Ladder::keep_from`]).
     pub fn client_handshake(
         &self,
         registry: &MechanismRegistry,
@@ -909,7 +925,11 @@ impl MechanismPolicy {
                 rungs.push((m.id.clone(), m.era, hs));
             }
         }
-        Ladder::new(step_after_ms, rungs)
+        let ladder = Ladder::new(step_after_ms, rungs)?;
+        Ok(match &ctx.answered_before {
+            Some(id) => ladder.keep_from(id),
+            None => ladder,
+        })
     }
 
     /// The server's acceptors, in the order they are asked: the automatic order,
@@ -933,7 +953,9 @@ impl MechanismPolicy {
 ///
 /// - **It steps down on silence**: when a rung has had `step_after_ms` since
 ///   its first [`poll`](Handshake::poll) without reporting that the server
-///   [`answered`](Handshake::answered).
+///   [`answered`](Handshake::answered). A rung that asks for a wait of its own
+///   ([`Handshake::answer_within_ms`]) has that instead; a rung from the one
+///   [kept to](Self::keep_from) on is never left on the clock.
 /// - **It steps down at once on [`Step::StepDown`]**: the server answered in a
 ///   mechanism the rung recognises and does not speak.
 /// - **It never steps down on a failure**: a rung's [`Step::Failed`] ends the
@@ -958,6 +980,8 @@ pub struct Ladder {
     started: Option<u64>,
     /// Stepped down since [`Handshake::take_fresh_endpoint`] was last asked.
     fresh_endpoint: bool,
+    /// The first rung not left on the clock, if any.
+    keep_from: Option<usize>,
 }
 
 impl fmt::Debug for Ladder {
@@ -965,6 +989,7 @@ impl fmt::Debug for Ladder {
         f.debug_struct("Ladder")
             .field("progress", &self.progress)
             .field("step_after_ms", &self.step_after_ms)
+            .field("keep_from", &self.keep_from)
             .finish_non_exhaustive()
     }
 }
@@ -993,7 +1018,24 @@ impl Ladder {
             step_after_ms,
             started: None,
             fresh_endpoint: false,
+            keep_from: None,
         })
+    }
+
+    /// Keeps to `mechanism`'s rung: neither it nor a rung after it is left
+    /// for want of an answer, however long the answer takes, so lost datagrams
+    /// never take the connection below a mechanism the zone is known to speak.
+    /// Each rung still steps down when the server answers in a mechanism it
+    /// does not speak ([`Step::StepDown`]). A mechanism not on the ladder
+    /// changes nothing.
+    pub fn keep_from(mut self, mechanism: &MechanismId) -> Self {
+        self.keep_from = self
+            .progress
+            .0
+            .rungs
+            .iter()
+            .position(|(id, _)| id == mechanism);
+        self
     }
 
     /// A handle that reports which rung is in use and which one won. Keep it
@@ -1050,9 +1092,12 @@ impl Handshake for Ladder {
 
     fn poll(&mut self, now: u64, out: &mut Vec<Vec<u8>>) -> Step {
         let started = *self.started.get_or_insert(now);
+        let wait = self.rung().answer_within_ms().unwrap_or(self.step_after_ms);
+        let above_kept = self.keep_from.is_none_or(|k| self.current() < k);
         if !self.on_last()
+            && above_kept
             && !self.rung().answered()
-            && now.saturating_sub(started) >= self.step_after_ms
+            && now.saturating_sub(started) >= wait
         {
             self.step_down(now, out);
             return Step::Pending;
@@ -1063,6 +1108,10 @@ impl Handshake for Ladder {
 
     fn answered(&self) -> bool {
         self.rungs[self.current()].answered()
+    }
+
+    fn answer_within_ms(&self) -> Option<u64> {
+        self.rungs[self.current()].answer_within_ms()
     }
 
     fn abandon(&mut self, now: u64, out: &mut Vec<Vec<u8>>) {

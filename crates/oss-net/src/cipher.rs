@@ -146,11 +146,14 @@ impl core::fmt::Debug for Step {
 /// keep the first connection (its keys, or the kind of client it recorded)
 /// until it is closed, so the next rung is answered and then not heard.
 ///
-/// Three hooks, all optional, let a rung take part in stepping down properly,
-/// and a fourth lets the connection's driver start the next rung afresh:
+/// Four hooks, all optional, let a rung take part in stepping down properly,
+/// and a fifth lets the connection's driver start the next rung afresh:
 ///
 /// - [`Handshake::answered`]: the server is talking to this rung; do not step
 ///   down on the clock.
+/// - [`Handshake::answer_within_ms`]: how long this rung should be given to
+///   get an answer before the clock steps down from it, when that is not the
+///   ladder's own wait.
 /// - [`Step::StepDown`]: the server answered in a mechanism this rung does not
 ///   speak; step down now.
 /// - [`Handshake::abandon`]: this rung is being left; send whatever closes what
@@ -159,7 +162,7 @@ impl core::fmt::Debug for Step {
 ///   should reach the server from a new local endpoint, where the server holds
 ///   nothing. [`crate::Connection::take_fresh_endpoint`] passes it to the driver.
 ///
-/// A handshake that wraps another must forward all four.
+/// A handshake that wraps another must forward all five.
 pub trait Handshake: Send {
     /// Handles a datagram received during setup. Raw replies go to `out`.
     fn on_datagram(&mut self, now: u64, data: &[u8], out: &mut Vec<Vec<u8>>) -> Step;
@@ -172,6 +175,16 @@ pub trait Handshake: Send {
     /// the rest of setup takes. Default: never.
     fn answered(&self) -> bool {
         false
+    }
+
+    /// How long this rung should be given to get the server's first answer
+    /// before a [`Fallback`] or a [`crate::mechanism::Ladder`] steps down from
+    /// it on the clock, when it needs a wait of its own: a rung that resends
+    /// its opening on a short cycle can ask for long enough to cover several
+    /// lost datagrams. Default: `None`, the wait the fallback or ladder was
+    /// given.
+    fn answer_within_ms(&self) -> Option<u64> {
+        None
     }
 
     /// This rung is being left for the next one. Queue in `out` whatever closes
@@ -285,7 +298,11 @@ impl Handshake for Fallback {
         if self.on_secondary {
             return self.secondary.poll(now, out);
         }
-        if !self.primary.answered() && now.saturating_sub(started) >= self.switch_after_ms {
+        let wait = self
+            .primary
+            .answer_within_ms()
+            .unwrap_or(self.switch_after_ms);
+        if !self.primary.answered() && now.saturating_sub(started) >= wait {
             self.step_down(now, out);
             return Step::Pending;
         }
@@ -298,6 +315,14 @@ impl Handshake for Fallback {
             self.secondary.answered()
         } else {
             self.primary.answered()
+        }
+    }
+
+    fn answer_within_ms(&self) -> Option<u64> {
+        if self.on_secondary {
+            self.secondary.answer_within_ms()
+        } else {
+            self.primary.answer_within_ms()
         }
     }
 
