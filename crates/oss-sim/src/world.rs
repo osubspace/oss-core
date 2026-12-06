@@ -14,7 +14,7 @@ use crate::map::{MAP_TILES, TileMap, is_solid_id, tile};
 use crate::prize::Green;
 use crate::settings::ArenaSettings;
 use crate::ship::{Ship, ShipInput, ShipState, active, cap, tick_reached, toggle};
-use crate::weapons::{Projectile, ProjectileKind};
+use crate::weapons::{Launch, Projectile, ProjectileKind};
 
 /// Things that happened during a tick, for sound, effects, messages and networking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -744,7 +744,7 @@ impl World {
         }
 
         // --- Weapons ----------------------------------------------------------------
-        self.fire_weapons(index, input, events);
+        let shot = self.fire_weapons(index, input, events);
 
         // --- Movement and wall collision --------------------------------------------
         self.move_ship(index, events);
@@ -777,6 +777,15 @@ impl World {
             let (id, to) = (moved.id, moved.pos);
             self.ships[index] = moved;
             events.push(Event::Warped { ship: id, from, to });
+        }
+
+        // The shot leaves from where the ship is at the end of the tick, with its
+        // speed then: what this tick's report says, and so where every other
+        // client makes it (nullspace fires after the ship has moved and sends
+        // that place, `ShipController::FireWeapons`, MIT).
+        if let Some(w) = shot {
+            let launch = Launch::of_ship(&self.ships[index], tick);
+            self.launch(&launch, w);
         }
     }
 

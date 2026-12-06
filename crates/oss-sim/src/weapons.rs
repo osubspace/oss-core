@@ -4,11 +4,14 @@
 //! Behaviour follows the Continuum client as documented by the nullspace client (MIT).
 
 use crate::fixed::{
-    DIRECTION_HEADINGS, ENERGY_SCALE, POS_SCALE, Pos, VEL_SCALE, Vec2, Vel, VieRng, heading, isqrt,
-    scale_unit,
+    DIRECTION_HEADINGS, ENERGY_SCALE, POS_SCALE, Pos, UNIT_ONE, VEL_SCALE, Vec2, Vel, VieRng,
+    heading, isqrt, scale_unit,
 };
 use crate::map::tile;
-use crate::ship::{ShipInput, ShipState, active, cap, later, tick_after, tick_reached, toggle};
+use crate::remote::{RemoteWeapon, RemoteWeaponKind};
+use crate::ship::{
+    Ship, ShipInput, ShipState, active, cap, later, tick_after, tick_reached, toggle,
+};
 use crate::world::{Event, Terrain, World};
 
 /// Half-size in pixels of a weapon's hit box against ships.
@@ -35,8 +38,10 @@ pub enum ProjectileKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxTrigger {
     pub target: u16,
-    /// Largest axis distance to the target seen so far (pixels).
-    pub closest: i32,
+    /// Largest axis distance to the target seen so far, in position units
+    /// (1/[`POS_SCALE`] pixel): measured unrounded, as the original client
+    /// measures it (nullspace `WeaponManager::Simulate`, MIT).
+    pub closest: i64,
     pub sensor_end_tick: u32,
 }
 
@@ -70,6 +75,11 @@ pub struct Projectile {
     pub rng_seed: u32,
     /// Decoy: the owner's rotation at launch.
     pub launch_rotation: u32,
+    /// The volley a bullet was fired in, named by its first bullet's id: every
+    /// bullet of one gun shot (both barrels, multifire) shares it. When one of
+    /// them hits a ship the rest explode where they are and do no damage, so a
+    /// volley hits once (nullspace `WeaponManager` link removal, MIT).
+    pub link: Option<u32>,
 }
 
 impl Projectile {
@@ -82,7 +92,7 @@ impl Projectile {
 }
 
 /// What a projectile did this tick.
-enum Outcome {
+pub(crate) enum Outcome {
     Continue,
     /// Disappear silently (expired, wormhole, inactive shrapnel on a wall).
     Vanish,
@@ -111,6 +121,41 @@ enum Shot {
     Decoy,
 }
 
+/// Where a shot leaves from and what it takes with it: the firing ship as its
+/// position report gives it, in whole pixels and in the report's speed units
+/// (px/10 s), on tick `tick`. Every client makes a shot from this, the firing
+/// client too, so all of them have it in the same place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Launch {
+    pub owner: u16,
+    pub freq: u16,
+    /// Ship type 0..=7.
+    pub ship_kind: u8,
+    pub at: Vec2<i32>,
+    pub vel: Vec2<i32>,
+    /// 0..40.
+    pub direction: u8,
+    /// A decoy's launch rotation, 1/40000 turn.
+    pub rotation: u32,
+    pub tick: u32,
+}
+
+impl Launch {
+    /// A shot from `ship` as it is now, which is what its next report says.
+    pub(crate) fn of_ship(ship: &Ship, tick: u32) -> Self {
+        Self {
+            owner: ship.id,
+            freq: ship.freq,
+            ship_kind: ship.kind,
+            at: ship.pos.pixels(),
+            vel: ship.vel.to_wire(),
+            direction: ship.direction(),
+            rotation: ship.rotation,
+            tick,
+        }
+    }
+}
+
 impl World {
     /// Whether ship `index` is blocked from warping by an enemy's antiwarp (or the
     /// settle delay after its own warp).
@@ -132,7 +177,16 @@ impl World {
         })
     }
 
-    pub(crate) fn fire_weapons(&mut self, index: usize, input: ShipInput, events: &mut Vec<Event>) {
+    /// Uses the items and fires the weapon that `input` asks of ship `index` this
+    /// tick: the cost, the delays, the events, a repel's push. A weapon that
+    /// makes projectiles is returned rather than made: [`World::launch`] makes it
+    /// once the ship has moved, from the state the ship reports.
+    pub(crate) fn fire_weapons(
+        &mut self,
+        index: usize,
+        input: ShipInput,
+        events: &mut Vec<Event>,
+    ) -> Option<RemoteWeapon> {
         let tick = self.tick;
         let ship = &self.ships[index];
         let s = self.settings.ships[ship.kind as usize];
@@ -260,25 +314,17 @@ impl World {
                 });
             }
         }
-        let Some(shot) = shot else { return };
+        let shot = shot?;
 
         if in_safe {
             // Continuum stops you dead instead of firing inside a safe zone.
             self.ships[index].vel = Vel::default();
-            return;
+            return None;
         }
 
-        // Projectiles start from what the network would see (whole pixels, whole
-        // px/10s), so local and remote copies of a shot match.
         let ship = &self.ships[index];
         let origin = Pos::from_pixels(p.x, p.y);
-        let base_vel = {
-            let w = ship.vel.to_wire();
-            Vel::from_wire(w.x, w.y)
-        };
-        let direction = ship.direction();
-        let fwd = DIRECTION_HEADINGS[direction as usize];
-        let rotation = ship.rotation;
+        let fwd = DIRECTION_HEADINGS[ship.direction() as usize];
         let free = active(tick, ship.super_end_tick);
         let shrap = if ship.guns > 0 {
             (
@@ -291,8 +337,16 @@ impl World {
         };
         let bouncing_bullets = ship.has(cap::BOUNCING_BULLETS);
         let proximity = ship.has(cap::PROXIMITY);
-        let radius = s.radius_pixels();
         let mut energy_cost = 0;
+        let weapon = |kind, level, alternate| RemoteWeapon {
+            kind,
+            level,
+            alternate,
+            shrap: shrap.0,
+            shrap_level: shrap.1,
+            shrap_bouncing: shrap.2,
+        };
+        let mut launched = None;
 
         match shot {
             Shot::Repel => {
@@ -309,47 +363,19 @@ impl World {
             Shot::Burst => {
                 self.ships[index].items.bursts -= 1;
                 self.item_delay(index, s.bomb_fire_delay);
-                let count = s.burst_shrapnel.max(1) as i64;
-                let end = tick.wrapping_add(self.settings.bullet_alive_time);
-                for i in 0..count {
-                    let dir = heading(i * 40_000 / count);
-                    let v = scale_unit(dir, s.burst_speed as i64 * VEL_SCALE as i64);
-                    let mut pr = self.new_projectile(
-                        id,
-                        freq,
-                        ProjectileKind::Burst,
-                        0,
-                        origin,
-                        vel(v),
-                        end,
-                    );
-                    pr.bouncing = true;
-                    self.projectiles.push(pr);
-                }
+                launched = Some(weapon(RemoteWeaponKind::Burst, 0, false));
                 events.push(Event::BurstFired { ship: id });
             }
             Shot::Thor => {
                 self.ships[index].items.thors -= 1;
                 self.item_delay(index, s.bomb_fire_delay);
-                let v = scale_unit(fwd, s.bomb_speed as i64 * VEL_SCALE as i64);
-                let end = tick.wrapping_add(self.settings.bomb_alive_time);
-                let v = Vel::new(base_vel.x + v.x as i32, base_vel.y + v.y as i32);
-                let mut pr = self.new_projectile(id, freq, ProjectileKind::Thor, 0, origin, v, end);
-                pr.proximity = true;
-                (pr.shrap, pr.shrap_level, pr.shrap_bouncing) = shrap;
-                pr.rng_seed = shrap_seed(&pr);
-                self.projectiles.push(pr);
+                launched = Some(weapon(RemoteWeaponKind::Thor, 0, false));
                 events.push(Event::ThorFired { ship: id });
             }
             Shot::Decoy => {
                 self.ships[index].items.decoys -= 1;
                 self.item_delay(index, s.bomb_fire_delay);
-                let end = tick.wrapping_add(self.settings.decoy_alive_time);
-                let mut pr =
-                    self.new_projectile(id, freq, ProjectileKind::Decoy, 0, origin, base_vel, end);
-                pr.launch_rotation = rotation;
-                pr.bouncing = true;
-                self.projectiles.push(pr);
+                launched = Some(weapon(RemoteWeaponKind::Decoy, 0, false));
                 events.push(Event::DecoyLaunched { ship: id });
             }
             Shot::Gun {
@@ -359,31 +385,19 @@ impl World {
                 delay,
             } => {
                 energy_cost = cost;
-                let end = tick.wrapping_add(self.settings.bullet_alive_time);
-                let spawn = |w: &mut World, pos: Pos, unit: Vec2<i32>| {
-                    let v = scale_unit(unit, s.bullet_speed as i64 * VEL_SCALE as i64);
-                    let v = Vel::new(base_vel.x + v.x as i32, base_vel.y + v.y as i32);
-                    let mut pr =
-                        w.new_projectile(id, freq, ProjectileKind::Bullet, level, pos, v, end);
-                    pr.bouncing = bouncing_bullets;
-                    w.projectiles.push(pr);
-                };
-                if s.double_barrel {
-                    // Barrels sit 3/4 of the radius either side of the nose.
-                    let off =
-                        scale_unit(Vec2::new(-fwd.y, fwd.x), radius as i64 * 3 / 4 * POS_SCALE);
-                    spawn(self, Pos::new(origin.x - off.x, origin.y - off.y), fwd);
-                    spawn(self, Pos::new(origin.x + off.x, origin.y + off.y), fwd);
+                let kind = if bouncing_bullets {
+                    RemoteWeaponKind::BouncingBullet
                 } else {
-                    spawn(self, origin, fwd);
-                }
-                if multi {
-                    // MultiFireAngle is in 1/111 degree; convert to 1/40000 turn.
-                    let spread = s.multi_fire_angle as i64 * 40_000 / (111 * 360);
-                    let base = direction as i64 * 1000;
-                    spawn(self, origin, heading(base + spread));
-                    spawn(self, origin, heading(base - spread));
-                }
+                    RemoteWeaponKind::Bullet
+                };
+                launched = Some(RemoteWeapon {
+                    kind,
+                    level,
+                    alternate: multi,
+                    shrap: 0,
+                    shrap_level: 0,
+                    shrap_bouncing: false,
+                });
                 let ship = &mut self.ships[index];
                 ship.next_gun_tick = tick.wrapping_add(delay);
                 ship.next_bomb_tick = later(ship.next_bomb_tick, ship.next_gun_tick);
@@ -395,36 +409,20 @@ impl World {
             }
             Shot::Bomb { level, cost, mine } => {
                 energy_cost = cost;
-                let (kind, v, end) = if mine {
-                    (
-                        ProjectileKind::Mine,
-                        Vel::default(),
-                        tick.wrapping_add(self.settings.mine_alive_time),
-                    )
-                } else {
-                    // Recoil is applied before the bomb inherits the ship's velocity.
+                if !mine {
+                    // Recoil, which the bomb inherits with the rest of the
+                    // ship's velocity.
                     let recoil = scale_unit(fwd, s.bomb_thrust as i64 * VEL_SCALE as i64);
                     let ship = &mut self.ships[index];
                     ship.vel.x -= recoil.x as i32;
                     ship.vel.y -= recoil.y as i32;
-                    let v = scale_unit(fwd, s.bomb_speed as i64 * VEL_SCALE as i64);
-                    let v = Vel::new(
-                        base_vel.x - recoil.x as i32 + v.x as i32,
-                        base_vel.y - recoil.y as i32 + v.y as i32,
-                    );
-                    (
-                        ProjectileKind::Bomb,
-                        v,
-                        tick.wrapping_add(self.settings.bomb_alive_time),
-                    )
+                }
+                let kind = if proximity {
+                    RemoteWeaponKind::ProximityBomb
+                } else {
+                    RemoteWeaponKind::Bomb
                 };
-                let mut pr = self.new_projectile(id, freq, kind, level, origin, v, end);
-                pr.bounces_left = if mine { 0 } else { s.bomb_bounce_count };
-                pr.emp = s.emp_bomb;
-                pr.proximity = proximity;
-                (pr.shrap, pr.shrap_level, pr.shrap_bouncing) = shrap;
-                pr.rng_seed = shrap_seed(&pr);
-                self.projectiles.push(pr);
+                launched = Some(weapon(kind, level, mine));
                 let delay = if mine {
                     s.landmine_fire_delay
                 } else {
@@ -452,6 +450,134 @@ impl World {
             // Firing breaks cloak.
             ship.toggles = (ship.toggles & !toggle::CLOAK) | toggle::FLASH;
         }
+        launched
+    }
+
+    /// Makes the projectiles of weapon `w` fired from `l`, as every client makes
+    /// them from the shot's report (nullspace `WeaponManager::FireWeapons` and
+    /// `GenerateWeapon`, MIT), and returns how many: they are the last in
+    /// [`World::projectiles`]. They are made on `l.tick` and first move on the
+    /// tick after it. A repel makes none.
+    pub(crate) fn launch(&mut self, l: &Launch, w: RemoteWeapon) -> usize {
+        let s = self.settings.ships[l.ship_kind as usize % 8];
+        let first = self.projectiles.len();
+        let origin = Pos::from_pixels(l.at.x, l.at.y);
+        let base = Vel::from_wire(l.vel.x, l.vel.y);
+        let fwd = DIRECTION_HEADINGS[l.direction as usize % 40];
+        let level = w.level.min(3);
+        let add = |a: Vel, b: Vec2<i64>| Vel::new(a.x + b.x as i32, a.y + b.y as i32);
+        let make = |world: &mut World, kind, level, pos, v, life: u32| -> usize {
+            let mut pr = world.new_projectile(
+                l.owner,
+                l.freq,
+                kind,
+                level,
+                pos,
+                v,
+                l.tick.wrapping_add(life),
+            );
+            pr.spawn_tick = l.tick;
+            world.projectiles.push(pr);
+            world.projectiles.len() - 1
+        };
+        match w.kind {
+            RemoteWeaponKind::Bullet | RemoteWeaponKind::BouncingBullet => {
+                let life = self.settings.bullet_alive_time;
+                let bouncing = w.kind == RemoteWeaponKind::BouncingBullet;
+                let link = Some(self.next_projectile_id);
+                let bullet = |world: &mut World, pos: Pos, unit: Vec2<i32>| {
+                    let v = add(
+                        base,
+                        scale_unit(unit, s.bullet_speed as i64 * VEL_SCALE as i64),
+                    );
+                    let i = make(world, ProjectileKind::Bullet, level, pos, v, life);
+                    let pr = &mut world.projectiles[i];
+                    pr.bouncing = bouncing;
+                    pr.link = link;
+                };
+                if s.double_barrel {
+                    // Barrels sit 3/4 of the radius either side of the nose, in
+                    // whole pixels cut toward zero, as the original client
+                    // offsets the report's place.
+                    let r = s.radius_pixels() as i64;
+                    let cut = |c: i32| (c as i64 * r * 3 / (4 * UNIT_ONE as i64)) * POS_SCALE;
+                    let (ox, oy) = (cut(-fwd.y), cut(fwd.x));
+                    bullet(self, Pos::new(origin.x - ox, origin.y - oy), fwd);
+                    bullet(self, Pos::new(origin.x + ox, origin.y + oy), fwd);
+                } else {
+                    bullet(self, origin, fwd);
+                }
+                if w.alternate {
+                    // MultiFireAngle is in 1/111 degree; convert to 1/40000 turn.
+                    let spread = s.multi_fire_angle as i64 * 40_000 / (111 * 360);
+                    let b = l.direction as i64 % 40 * 1000;
+                    bullet(self, origin, heading(b + spread));
+                    bullet(self, origin, heading(b - spread));
+                }
+            }
+            RemoteWeaponKind::Bomb | RemoteWeaponKind::ProximityBomb | RemoteWeaponKind::Thor => {
+                let thor = w.kind == RemoteWeaponKind::Thor;
+                let mine = w.alternate && !thor;
+                let bomb_speed = scale_unit(fwd, s.bomb_speed as i64 * VEL_SCALE as i64);
+                let (kind, v, life) = if thor {
+                    (
+                        ProjectileKind::Thor,
+                        add(base, bomb_speed),
+                        self.settings.bomb_alive_time,
+                    )
+                } else if mine {
+                    (
+                        ProjectileKind::Mine,
+                        Vel::default(),
+                        self.settings.mine_alive_time,
+                    )
+                } else {
+                    (
+                        ProjectileKind::Bomb,
+                        add(base, bomb_speed),
+                        self.settings.bomb_alive_time,
+                    )
+                };
+                let i = make(self, kind, if thor { 0 } else { level }, origin, v, life);
+                let pr = &mut self.projectiles[i];
+                pr.bounces_left = if kind == ProjectileKind::Bomb {
+                    s.bomb_bounce_count
+                } else {
+                    0
+                };
+                pr.emp = s.emp_bomb && !thor;
+                pr.proximity = thor || w.kind == RemoteWeaponKind::ProximityBomb;
+                pr.shrap = w.shrap;
+                pr.shrap_level = w.shrap_level.min(3);
+                pr.shrap_bouncing = w.shrap_bouncing;
+                // Seeded with the level the report gives, a thor's too.
+                let made = pr.level;
+                pr.level = level;
+                pr.rng_seed = shrap_seed(pr);
+                pr.level = made;
+            }
+            RemoteWeaponKind::Burst => {
+                let count = s.burst_shrapnel.max(1) as i64;
+                let life = self.settings.bullet_alive_time;
+                for i in 0..count {
+                    let v = vel(scale_unit(
+                        heading(i * 40_000 / count),
+                        s.burst_speed as i64 * VEL_SCALE as i64,
+                    ));
+                    let i = make(self, ProjectileKind::Burst, 0, origin, v, life);
+                    self.projectiles[i].bouncing = true;
+                }
+            }
+            RemoteWeaponKind::Decoy => {
+                let life = self.settings.decoy_alive_time;
+                let i = make(self, ProjectileKind::Decoy, 0, origin, base, life);
+                let pr = &mut self.projectiles[i];
+                pr.launch_rotation = l.rotation;
+                pr.bouncing = true;
+            }
+            RemoteWeaponKind::Repel => {}
+        }
+        self.projectiles.len() - first
     }
 
     /// Item use (repel, burst, thor, decoy) blocks weapons for the bomb delay.
@@ -605,34 +731,106 @@ impl World {
             prox: None,
             rng_seed: 0,
             launch_rotation: 0,
+            link: None,
         }
     }
 
+    /// The box of every living ship, in the world's order, for the hit tests
+    /// of one tick: where each ship is in whole pixels and how big it is,
+    /// worked out once rather than once for every weapon.
+    pub(crate) fn hit_boxes(&self, boxes: &mut Vec<HitBox>) {
+        boxes.clear();
+        boxes.extend(self.ships.iter().filter(|s| s.is_alive()).map(|s| HitBox {
+            id: s.id,
+            freq: s.freq,
+            at: s.pos.pixels(),
+            pos: s.pos,
+            radius: self.settings.ships[s.kind as usize % 8].radius_pixels(),
+        }));
+    }
+
     pub(crate) fn step_projectiles(&mut self, events: &mut Vec<Event>) {
+        let tick = self.tick;
+        // A player on a safe tile has nothing in flight: every weapon of theirs
+        // is taken away, as the original client does each frame (nullspace
+        // `WeaponManager::Update`, MIT). Nobody there, it never allocates.
+        let safe: Vec<u16> = self
+            .ships
+            .iter()
+            .filter(|s| {
+                let p = s.pos.pixels();
+                s.is_alive() && self.map.tile_at_pixel(p.x, p.y) == tile::SAFE
+            })
+            .map(|s| s.id)
+            .collect();
+        if !safe.is_empty() {
+            self.projectiles.retain(|p| !safe.contains(&p.owner));
+        }
+        // Volleys that hit a ship this tick; empty, it never allocates.
+        let mut hit_volleys = Vec::new();
+        let mut boxes = Vec::with_capacity(self.ships.len());
+        self.hit_boxes(&mut boxes);
         let mut i = 0;
         while i < self.projectiles.len() {
-            match self.step_projectile(i) {
+            // A shot fired this tick, or shrapnel an explosion released this
+            // tick, first moves on the next: the original client simulates a
+            // weapon only for the ticks after the one it was made on
+            // (nullspace `WeaponManager::Update` and `GenerateWeapon`, MIT). A
+            // shot fired by your own ship therefore stays where every other
+            // client puts it from your report.
+            if self.projectiles[i].spawn_tick == tick {
+                i += 1;
+                continue;
+            }
+            match self.step_projectile(i, tick, &boxes) {
                 Outcome::Continue => i += 1,
                 Outcome::Vanish => {
                     self.projectiles.swap_remove(i);
                 }
                 Outcome::Explode { at, target } => {
                     let pr = self.projectiles.swap_remove(i);
-                    self.explode(&pr, at, target, events);
+                    let direct = volley_hit(&pr, target, &mut hit_volleys);
+                    self.explode(&pr, at, direct, events);
+                    // It may have killed a ship.
+                    self.hit_boxes(&mut boxes);
                 }
+            }
+        }
+        self.end_volleys(&hit_volleys, events);
+    }
+
+    /// Explodes, where they are and without damage, the bullets left of every
+    /// volley in `volleys`: one of each has hit a ship.
+    pub(crate) fn end_volleys(&mut self, volleys: &[u32], events: &mut Vec<Event>) {
+        if volleys.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.projectiles.len() {
+            if self.projectiles[i]
+                .link
+                .is_some_and(|link| volleys.contains(&link))
+            {
+                let pr = self.projectiles.swap_remove(i);
+                self.explode(&pr, pr.pos, None, events);
+            } else {
+                i += 1;
             }
         }
     }
 
-    fn step_projectile(&mut self, i: usize) -> Outcome {
-        let tick = self.tick;
+    /// Moves projectile `i` one tick, as on tick `tick`, and tests it against
+    /// walls and the ships in `boxes` (from [`World::hit_boxes`]).
+    pub(crate) fn step_projectile(&mut self, i: usize, tick: u32, boxes: &[HitBox]) -> Outcome {
         let terrain = Terrain {
             map: &self.map,
             bricks: &self.bricks,
         };
         let pr = &mut self.projectiles[i];
         pr.prev_pos = pr.pos;
-        if tick_reached(tick, pr.end_tick) {
+        // Made on T with a life of N, a weapon moves on T + 1 to T + N and is
+        // gone on T + N + 1 (nullspace `WeaponManager::Simulate`, MIT).
+        if tick_after(tick, pr.end_tick) {
             return Outcome::Vanish;
         }
         let before = pr.pos;
@@ -727,8 +925,9 @@ impl World {
                     target: None,
                 };
             };
-            let (w, t) = (pr.pos.pixels(), target.pos.pixels());
-            let off = (w.x - t.x).abs().max((w.y - t.y).abs());
+            let off = (pr.pos.x - target.pos.x)
+                .abs()
+                .max((pr.pos.y - target.pos.y).abs());
             if off > trig.closest || tick_reached(tick, trig.sensor_end_tick) {
                 return Outcome::Explode {
                     at: before,
@@ -741,8 +940,13 @@ impl World {
             return Outcome::Continue;
         }
 
+        // The hit test (nullspace `WeaponManager::Simulate`, MIT): the weapon's
+        // box against each ship's, both centred on whole pixels, where both are
+        // after this tick's moves. Every ship is visited, so the one that a
+        // shot touches is found whatever order the ships are in.
         let wp = pr.pos.pixels();
-        let sense = if pr.proximity && pr.is_bomb_like() {
+        let prox = pr.proximity && pr.is_bomb_like();
+        let sense = if prox {
             let extra = if pr.kind == ProjectileKind::Thor {
                 3
             } else {
@@ -752,50 +956,66 @@ impl World {
         } else {
             WEAPON_HIT_RADIUS
         };
-        for ship in &self.ships {
-            if !ship.is_alive() || ship.freq == pr.freq {
+        // The first ship hit directly, and the last one a proximity bomb sensed.
+        let mut direct = None;
+        let mut sensed = None;
+        for ship in boxes {
+            if ship.freq == pr.freq {
                 continue;
             }
-            let r = self.settings.ships[ship.kind as usize].radius_pixels();
-            let sp = ship.pos.pixels();
+            let (r, sp) = (ship.radius, ship.at);
             if !boxes_overlap(sp.x, sp.y, r, wp.x, wp.y, sense) {
                 continue;
             }
-            if sense != WEAPON_HIT_RADIUS {
+            if prox {
+                // Sensed: wait for the target to move away, unless the bomb was
+                // made on top of it, when it goes off on its next tick.
                 let fresh = tick == pr.spawn_tick.wrapping_add(1);
                 let delay = if fresh {
                     0
                 } else {
                     self.settings.bomb_explode_delay
                 };
-                let closest = (wp.x - sp.x).abs().max((wp.y - sp.y).abs());
-                let target = ship.id;
-                let direct = boxes_overlap(sp.x, sp.y, r, wp.x, wp.y, WEAPON_HIT_RADIUS);
-                if direct {
-                    return Outcome::Explode {
-                        at: before,
-                        target: Some(target),
-                    };
-                }
-                self.projectiles[i].prox = Some(ProxTrigger {
-                    target,
+                let closest = (pr.pos.x - ship.pos.x)
+                    .abs()
+                    .max((pr.pos.y - ship.pos.y).abs());
+                sensed = Some(ProxTrigger {
+                    target: ship.id,
                     closest,
                     sensor_end_tick: tick.wrapping_add(delay),
                 });
-                return Outcome::Continue;
+                if !boxes_overlap(sp.x, sp.y, r, wp.x, wp.y, WEAPON_HIT_RADIUS) {
+                    continue;
+                }
             }
-            // Bombs explode where they were before entering the ship.
-            let at = if pr.is_bomb_like() { before } else { pr.pos };
+            direct = direct.or(Some(ship.id));
+        }
+        if let Some(target) = direct {
+            // Bombs and mines explode where they were before entering the ship;
+            // bullets and thors where they are.
+            let at = match pr.kind {
+                ProjectileKind::Bomb | ProjectileKind::Mine => before,
+                _ => pr.pos,
+            };
             return Outcome::Explode {
                 at,
-                target: Some(ship.id),
+                target: Some(target),
             };
+        }
+        if sensed.is_some() {
+            self.projectiles[i].prox = sensed;
         }
         Outcome::Continue
     }
 
     /// Ends a projectile at `at`, applying damage and releasing shrapnel.
-    fn explode(&mut self, pr: &Projectile, at: Pos, direct: Option<u16>, events: &mut Vec<Event>) {
+    pub(crate) fn explode(
+        &mut self,
+        pr: &Projectile,
+        at: Pos,
+        direct: Option<u16>,
+        events: &mut Vec<Event>,
+    ) {
         events.push(Event::Explosion {
             pos: at,
             kind: pr.kind,
@@ -819,8 +1039,24 @@ impl World {
                     }
                     _ => a.bullet_damage_level + a.bullet_damage_upgrade * pr.level as u32,
                 };
-                let damage = self.randomise_bullet_damage(damage);
-                self.damage(target, pr.owner, damage, 0, events);
+                // Each player's client tests its own ship against every shot
+                // (nullspace `WeaponManager::Simulate`, MIT), so a shot that
+                // touches more than one ship hits each of them that this world
+                // damages, the one it was stopped by or not.
+                let p = at.pixels();
+                for k in 0..self.ships.len() {
+                    let ship = &self.ships[k];
+                    let r = self.settings.ships[ship.kind as usize].radius_pixels();
+                    let sp = ship.pos.pixels();
+                    let touching = ship.id == target
+                        || boxes_overlap(sp.x, sp.y, r, p.x, p.y, WEAPON_HIT_RADIUS);
+                    if !ship.takes_damage || ship.freq == pr.freq || !touching {
+                        continue;
+                    }
+                    let id = ship.id;
+                    let damage = self.randomise_bullet_damage(damage);
+                    self.damage(id, pr.owner, damage, 0, events);
+                }
             }
             return;
         }
@@ -845,7 +1081,11 @@ impl World {
         let explode = (a.bomb_explode_pixels * (1 + level)) as i64;
         let emp_time = a.ebomb_shutdown_time as i64;
         if explode > 0 && bomb_dmg > 0 {
-            let at_px = at.pixels();
+            // Measured from where the bomb is, after the move that set it off:
+            // the original client works out the damage before it puts the bomb
+            // back to explode where it was (nullspace `WeaponManager::Simulate`,
+            // MIT). On a wall the two are the same place.
+            let at_px = pr.pos.pixels();
             let dist_to = |p: Pos| {
                 let p = p.pixels();
                 let (dx, dy) = ((p.x - at_px.x) as i64, (p.y - at_px.y) as i64);
@@ -1026,10 +1266,29 @@ pub(crate) fn vel(v: Vec2<i64>) -> Vel {
     Vel::new(v.x as i32, v.y as i32)
 }
 
+/// The ship a shot that exploded on `target` damages: none if another bullet of
+/// its volley has already hit one (`hit`, the volleys that have, which this adds
+/// to).
+pub(crate) fn volley_hit(pr: &Projectile, target: Option<u16>, hit: &mut Vec<u32>) -> Option<u16> {
+    let (Some(_), Some(link)) = (target, pr.link) else {
+        return target;
+    };
+    if hit.contains(&link) {
+        None
+    } else {
+        hit.push(link);
+        target
+    }
+}
+
 /// Seed for a bomb's shrapnel spread, from its launch state (so every client that saw
 /// the same weapon packet sprays the same shrapnel).
 pub(crate) fn shrap_seed(pr: &Projectile) -> u32 {
-    let p = pr.pos.pixels();
+    shrap_seed_at(pr, pr.pos.pixels())
+}
+
+/// [`shrap_seed`] with the bomb fired from `p` rather than where it is.
+pub(crate) fn shrap_seed_at(pr: &Projectile, p: Vec2<i32>) -> u32 {
     let v = pr.vel.to_wire();
     (pr.shrap as u32)
         .wrapping_add(pr.level as u32)
@@ -1043,6 +1302,19 @@ pub(crate) fn shrap_seed(pr: &Projectile) -> u32 {
 /// Inclusive-max box overlap test, matching Continuum's ship/weapon checks.
 pub(crate) const fn boxes_overlap(ax: i32, ay: i32, ar: i32, bx: i32, by: i32, br: i32) -> bool {
     ax + ar >= bx - br && ax - ar < bx + br && ay + ar >= by - br && ay - ar < by + br
+}
+
+/// A living ship as the hit test sees it (see [`World::hit_boxes`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HitBox {
+    id: u16,
+    freq: u16,
+    /// Where the ship is, in whole pixels.
+    at: Vec2<i32>,
+    /// Where it is, unrounded.
+    pos: Pos,
+    /// Half the box's side (`Ship:Radius`, 0 meaning 14).
+    radius: i32,
 }
 
 /// Moves a projectile along one axis; on entering a solid tile restores and reflects

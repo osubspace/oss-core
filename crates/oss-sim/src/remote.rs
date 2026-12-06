@@ -5,9 +5,9 @@
 //! (they bounce off walls but never respawn, warp or take damage locally); the weapons
 //! they fire are recreated from weapon packets so every client sees the same shots.
 
-use crate::fixed::{DIRECTION_HEADINGS, POS_SCALE, Pos, VEL_SCALE, Vec2, Vel, heading, scale_unit};
+use crate::fixed::{POS_SCALE, Pos, Vec2, Vel};
 use crate::ship::{Ship, ShipState, toggle};
-use crate::weapons::{ProjectileKind, shrap_seed, vel};
+use crate::weapons::{Launch, Outcome, shrap_seed_at, volley_hit};
 use crate::world::{Event, World, move_axis};
 
 /// Longest a reported position is carried forward (1 s).
@@ -261,169 +261,108 @@ impl World {
         }
     }
 
-    /// Fires the weapon of a report that was not taken (older than the last, or
-    /// badly stamped) as a taken report's would be fired, and then leaves the ship
-    /// as it was: the original client fires every weapon it is sent, whatever the
-    /// order (nullspace `WeaponManager::OnWeaponPacket`, MIT). Like a taken
-    /// report's, the shot leaves with the report's heading and velocity, from the
-    /// report's place if that is a jump away (a hidden ship, or 64 px or more), and
-    /// from where the ship is drawn if it is close. `age_ticks` and
-    /// `latency_ticks` are as for [`World::place_remote`].
-    pub fn fire_remote_from(
+    /// Fires the weapon in a report from ship `index`, `age_ticks` old (as for
+    /// [`World::place_remote`]), as the original client fires it (nullspace
+    /// `WeaponManager::OnWeaponPacket` and `GenerateWeapon`, MIT): from the
+    /// report's own place, with the report's speed and heading, made on the
+    /// tick it was fired and moved on tick by tick to now, hitting what it
+    /// meets on the way. Where the ship is shown, gliding toward the report,
+    /// has no part in it. Every report's weapon is fired, whatever its order.
+    ///
+    /// The shot is carried forward no further than its ship is
+    /// ([`World::place_remote`], 1 s), so the two stay together.
+    pub fn fire_remote(
         &mut self,
         index: usize,
         st: &RemoteState,
         age_ticks: u32,
-        latency_ticks: u32,
         w: RemoteWeapon,
         events: &mut Vec<Event>,
     ) {
-        let Some(ship) = self.ships.get(index).cloned() else {
-            return;
-        };
-        self.place_remote(index, st, age_ticks, latency_ticks);
-        self.fire_remote(index, w, events);
-        self.ships[index] = ship;
-    }
-
-    /// Recreates a weapon fired by ship `index` (already placed with
-    /// [`World::set_remote_state`] at the moment of firing).
-    pub fn fire_remote(&mut self, index: usize, w: RemoteWeapon, events: &mut Vec<Event>) {
         let Some(ship) = self.ships.get(index) else {
             return;
         };
-        let s = self.settings.ships[ship.kind as usize];
-        let tick = self.tick;
-        let (id, freq) = (ship.id, ship.freq);
-        let p = ship.pos.pixels();
-        let origin = Pos::from_pixels(p.x, p.y);
-        let base = {
-            let v = ship.vel.to_wire();
-            Vel::from_wire(v.x, v.y)
+        let (id, level, shown) = (ship.id, w.level.min(3), ship.pos);
+        if w.kind == RemoteWeaponKind::Repel {
+            // Centred on the report's place, as the original client makes it
+            // there; the ship is left where it is shown.
+            let at = Pos::from_pixels(st.x, st.y);
+            self.ships[index].pos = at;
+            self.repel(index, events);
+            self.ships[index].pos = shown;
+            events.push(Event::Repelled { ship: id, pos: at });
+            return;
+        }
+        let age = age_ticks.min(MAX_EXTRAPOLATION);
+        let fired = self.tick.wrapping_sub(age);
+        let launch = Launch {
+            owner: id,
+            freq: ship.freq,
+            ship_kind: ship.kind,
+            at: Vec2::new(st.x, st.y),
+            vel: Vec2::new(st.x_speed, st.y_speed),
+            direction: st.direction % 40,
+            rotation: (st.direction as u32 % 40) * 1000,
+            tick: fired,
         };
-        let direction = ship.direction();
-        let fwd = DIRECTION_HEADINGS[direction as usize];
-        let rotation = ship.rotation;
-        let level = w.level.min(3);
-        let add = |a: Vel, b: Vec2<i64>| Vel::new(a.x + b.x as i32, a.y + b.y as i32);
-
-        match w.kind {
-            RemoteWeaponKind::Bullet | RemoteWeaponKind::BouncingBullet => {
-                let end = tick.wrapping_add(self.settings.bullet_alive_time);
-                let bouncing = w.kind == RemoteWeaponKind::BouncingBullet;
-                let spawn = |world: &mut World, pos: Pos, unit: Vec2<i32>| {
-                    let v = add(
-                        base,
-                        scale_unit(unit, s.bullet_speed as i64 * VEL_SCALE as i64),
-                    );
-                    let mut pr =
-                        world.new_projectile(id, freq, ProjectileKind::Bullet, level, pos, v, end);
-                    pr.bouncing = bouncing;
-                    world.projectiles.push(pr);
-                };
-                if s.double_barrel {
-                    let off = scale_unit(
-                        Vec2::new(-fwd.y, fwd.x),
-                        s.radius_pixels() as i64 * 3 / 4 * POS_SCALE,
-                    );
-                    spawn(self, Pos::new(origin.x - off.x, origin.y - off.y), fwd);
-                    spawn(self, Pos::new(origin.x + off.x, origin.y + off.y), fwd);
-                } else {
-                    spawn(self, origin, fwd);
+        let first_id = self.next_projectile_id;
+        let made = self.launch(&launch, w);
+        events.push(match w.kind {
+            RemoteWeaponKind::Bullet | RemoteWeaponKind::BouncingBullet => Event::FiredGun {
+                ship: id,
+                level,
+                multifire: w.alternate,
+            },
+            RemoteWeaponKind::Thor => Event::ThorFired { ship: id },
+            RemoteWeaponKind::Bomb | RemoteWeaponKind::ProximityBomb if w.alternate => {
+                Event::LaidMine { ship: id, level }
+            }
+            RemoteWeaponKind::Bomb | RemoteWeaponKind::ProximityBomb => {
+                Event::FiredBomb { ship: id, level }
+            }
+            RemoteWeaponKind::Burst => Event::BurstFired { ship: id },
+            RemoteWeaponKind::Decoy => Event::DecoyLaunched { ship: id },
+            RemoteWeaponKind::Repel => unreachable!("handled above"),
+        });
+        if age == 0 {
+            return;
+        }
+        // Each projectile in turn, all of the ticks since it was fired, as the
+        // original client makes and moves one before the next.
+        let mut hit_volleys = Vec::new();
+        let mut boxes = Vec::with_capacity(self.ships.len());
+        self.hit_boxes(&mut boxes);
+        for n in 0..made as u32 {
+            let pid = first_id.wrapping_add(n);
+            let Some(i) = self.projectiles.iter().rposition(|p| p.id == pid) else {
+                continue;
+            };
+            let at = self.projectiles[i].pos.pixels();
+            for k in 1..=age {
+                match self.step_projectile(i, fired.wrapping_add(k), &boxes) {
+                    Outcome::Continue => continue,
+                    Outcome::Vanish => {
+                        self.projectiles.swap_remove(i);
+                    }
+                    Outcome::Explode { at, target } => {
+                        let pr = self.projectiles.swap_remove(i);
+                        let direct = volley_hit(&pr, target, &mut hit_volleys);
+                        self.explode(&pr, at, direct, events);
+                        // It may have killed a ship.
+                        self.hit_boxes(&mut boxes);
+                    }
                 }
-                if w.alternate {
-                    let spread = s.multi_fire_angle as i64 * 40_000 / (111 * 360);
-                    let b = direction as i64 * 1000;
-                    spawn(self, origin, heading(b + spread));
-                    spawn(self, origin, heading(b - spread));
-                }
-                events.push(Event::FiredGun {
-                    ship: id,
-                    level,
-                    multifire: w.alternate,
-                });
+                break;
             }
-            RemoteWeaponKind::Bomb | RemoteWeaponKind::ProximityBomb | RemoteWeaponKind::Thor => {
-                let thor = w.kind == RemoteWeaponKind::Thor;
-                let mine = w.alternate && !thor;
-                let (kind, v, life) = if thor {
-                    let v = add(
-                        base,
-                        scale_unit(fwd, s.bomb_speed as i64 * VEL_SCALE as i64),
-                    );
-                    (ProjectileKind::Thor, v, self.settings.bomb_alive_time)
-                } else if mine {
-                    (
-                        ProjectileKind::Mine,
-                        Vel::default(),
-                        self.settings.mine_alive_time,
-                    )
-                } else {
-                    let v = add(
-                        base,
-                        scale_unit(fwd, s.bomb_speed as i64 * VEL_SCALE as i64),
-                    );
-                    (ProjectileKind::Bomb, v, self.settings.bomb_alive_time)
-                };
-                let mut pr = self.new_projectile(
-                    id,
-                    freq,
-                    kind,
-                    if thor { 0 } else { level },
-                    origin,
-                    v,
-                    tick.wrapping_add(life),
-                );
-                pr.bounces_left = if kind == ProjectileKind::Bomb {
-                    s.bomb_bounce_count
-                } else {
-                    0
-                };
-                pr.emp = s.emp_bomb && !thor;
-                pr.proximity = thor || w.kind == RemoteWeaponKind::ProximityBomb;
-                pr.shrap = w.shrap;
-                pr.shrap_level = w.shrap_level.min(3);
-                pr.shrap_bouncing = w.shrap_bouncing;
-                pr.rng_seed = shrap_seed(&pr);
-                self.projectiles.push(pr);
-                events.push(match (thor, mine) {
-                    (true, _) => Event::ThorFired { ship: id },
-                    (_, true) => Event::LaidMine { ship: id, level },
-                    _ => Event::FiredBomb { ship: id, level },
-                });
-            }
-            RemoteWeaponKind::Burst => {
-                let count = s.burst_shrapnel.max(1) as i64;
-                let end = tick.wrapping_add(self.settings.bullet_alive_time);
-                for i in 0..count {
-                    let v = vel(scale_unit(
-                        heading(i * 40_000 / count),
-                        s.burst_speed as i64 * VEL_SCALE as i64,
-                    ));
-                    let mut pr =
-                        self.new_projectile(id, freq, ProjectileKind::Burst, 0, origin, v, end);
-                    pr.bouncing = true;
-                    self.projectiles.push(pr);
-                }
-                events.push(Event::BurstFired { ship: id });
-            }
-            RemoteWeaponKind::Decoy => {
-                let end = tick.wrapping_add(self.settings.decoy_alive_time);
-                let mut pr =
-                    self.new_projectile(id, freq, ProjectileKind::Decoy, 0, origin, base, end);
-                pr.launch_rotation = rotation;
-                pr.bouncing = true;
-                self.projectiles.push(pr);
-                events.push(Event::DecoyLaunched { ship: id });
-            }
-            RemoteWeaponKind::Repel => {
-                self.repel(index, events);
-                events.push(Event::Repelled {
-                    ship: id,
-                    pos: origin,
-                });
+            // A bomb's shrapnel seed is taken from where it was fired and its
+            // speed once it has caught up (nullspace `GenerateWeapon`, MIT).
+            if let Some(pr) = self.projectiles.get_mut(i).filter(|p| p.id == pid)
+                && pr.is_bomb_like()
+            {
+                pr.rng_seed = shrap_seed_at(pr, at);
             }
         }
+        self.end_volleys(&hit_volleys, events);
     }
 }
 
@@ -587,16 +526,13 @@ mod tests {
         w.ships[me].pos = Pos::from_pixels(8000, 8000);
         w.ships[me].energy = 100_000;
         let r = w.add_remote_ship(2, 0, 1);
-        w.set_remote_state(
-            r,
-            &RemoteState {
-                x: 7900,
-                y: 8000,
-                direction: 10,
-                ..Default::default()
-            },
-            0,
-        );
+        let st = RemoteState {
+            x: 7900,
+            y: 8000,
+            direction: 10,
+            ..Default::default()
+        };
+        w.set_remote_state(r, &st, 0);
         let mut ev = Vec::new();
         let gun = RemoteWeapon {
             kind: RemoteWeaponKind::Bullet,
@@ -606,7 +542,7 @@ mod tests {
             shrap_level: 0,
             shrap_bouncing: false,
         };
-        w.fire_remote(r, gun, &mut ev);
+        w.fire_remote(r, &st, 0, gun, &mut ev);
         assert_eq!(w.projectiles.len(), 1);
         let mut hit = false;
         for _ in 0..100 {
@@ -785,7 +721,7 @@ mod tests {
         w.ships[me].energy = 1_000;
         let r = w.add_remote_ship(2, 0, 1);
         w.set_remote_state(r, &at(7900), 0);
-        w.fire_remote(r, gun(), &mut Vec::new());
+        w.fire_remote(r, &at(7900), 0, gun(), &mut Vec::new());
         let mut killed_at = None;
         for _ in 0..100 {
             let ev = w.step(&[ShipInput::default(); 3]);
@@ -833,7 +769,7 @@ mod tests {
         w.step(&[]);
         w.set_remote_state(i, &at(9000), 0);
         assert!(!w.ships[i].is_alive());
-        w.fire_remote(i, gun(), &mut Vec::new());
+        w.fire_remote(i, &at(9000), 0, gun(), &mut Vec::new());
         let shot = w.projectiles.last().expect("fired").pos.pixels();
         assert!((shot.x - 9000).abs() < 40, "from x {}", shot.x);
     }
@@ -862,7 +798,7 @@ mod tests {
         w.ships[me].energy = 1_000;
         let r = w.add_remote_ship(2, 0, 1);
         w.set_remote_state(r, &at(7900), 0);
-        w.fire_remote(r, gun(), &mut Vec::new());
+        w.fire_remote(r, &at(7900), 0, gun(), &mut Vec::new());
         let mut killed_at = None;
         for _ in 0..100 {
             let ev = w.step(&[ShipInput::default()]);
@@ -1021,7 +957,7 @@ mod tests {
         let i = w.add_remote_ship(7, 2, 1);
         w.set_remote_state(i, &at(8000), 0);
         let before = w.ships[i].clone();
-        w.fire_remote_from(i, &at(9000), 0, 0, gun(), &mut Vec::new());
+        w.fire_remote(i, &at(9000), 0, gun(), &mut Vec::new());
         let shot = w.projectiles.last().expect("fired").pos.pixels();
         assert!((shot.x - 9000).abs() < 40, "from x {}", shot.x);
         assert_eq!(w.ships[i], before, "the ship is untouched");
