@@ -398,13 +398,21 @@ fn bomb_hits_wall_explodes_and_sprays_shrapnel() {
         }
     }
     assert!(exploded);
+    // Shrapnel first moves on the tick after the explosion, as every weapon does.
+    let released = w
+        .projectiles
+        .iter()
+        .filter(|p| p.kind == ProjectileKind::Shrapnel)
+        .count();
+    assert_eq!(released, 8);
+    w.step(&[]);
     let shrap: Vec<_> = w
         .projectiles
         .iter()
         .filter(|p| p.kind == ProjectileKind::Shrapnel)
         .collect();
-    // Eight evenly spread pieces; those aimed into the wall die at once (inactive
-    // shrapnel vanishes on walls), the rest fly away from it.
+    // Eight evenly spread pieces; those aimed into the wall die on their first
+    // move (inactive shrapnel vanishes on walls), the rest fly away from it.
     assert!((5..=8).contains(&shrap.len()), "{}", shrap.len());
     assert!(shrap.iter().any(|p| p.vel.x == 0 && p.vel.y > 0));
     assert!(shrap.iter().all(|p| p.vel.y >= 0));

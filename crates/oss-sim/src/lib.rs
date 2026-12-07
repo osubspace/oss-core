@@ -39,4 +39,6 @@ pub use weapons::{Fired, Projectile, ProjectileKind, ProxTrigger, fire_cost, fla
 pub use world::{Brick, Event, World};
 
 #[cfg(test)]
+mod hit_tests;
+#[cfg(test)]
 mod tests;
