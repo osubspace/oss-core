@@ -12,6 +12,7 @@ use crate::fixed::{
 };
 use crate::map::{MAP_TILES, TileMap, is_solid_id, tile};
 use crate::prize::Green;
+use crate::remote::RemoteWeaponKind;
 use crate::settings::ArenaSettings;
 use crate::ship::{Ship, ShipInput, ShipState, active, cap, tick_reached, toggle};
 use crate::weapons::{Launch, Projectile, ProjectileKind};
@@ -783,9 +784,20 @@ impl World {
         // speed then: what this tick's report says, and so where every other
         // client makes it (nullspace fires after the ship has moved and sends
         // that place, `ShipController::FireWeapons`, MIT).
+        // A repel pushes from there too.
         if let Some(w) = shot {
-            let launch = Launch::of_ship(&self.ships[index], tick);
-            self.launch(&launch, w);
+            if w.kind == RemoteWeaponKind::Repel {
+                self.repel(index, events);
+                let ship = &self.ships[index];
+                let p = ship.pos.pixels();
+                events.push(Event::Repelled {
+                    ship: ship.id,
+                    pos: Pos::from_pixels(p.x, p.y),
+                });
+            } else {
+                let launch = Launch::of_ship(&self.ships[index], tick);
+                self.launch(&launch, w);
+            }
         }
     }
 

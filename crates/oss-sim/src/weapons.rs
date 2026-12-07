@@ -323,7 +323,6 @@ impl World {
         }
 
         let ship = &self.ships[index];
-        let origin = Pos::from_pixels(p.x, p.y);
         let fwd = DIRECTION_HEADINGS[ship.direction() as usize];
         let free = active(tick, ship.super_end_tick);
         let shrap = if ship.guns > 0 {
@@ -346,19 +345,16 @@ impl World {
             shrap_level: shrap.1,
             shrap_bouncing: shrap.2,
         };
-        let mut launched = None;
-
+        let launched;
         match shot {
             Shot::Repel => {
                 let ship = &mut self.ships[index];
                 ship.items.repels -= 1;
                 ship.next_repel_tick = tick.wrapping_add(REPEL_DELAY);
                 self.item_delay(index, s.bomb_fire_delay);
-                self.repel(index, events);
-                events.push(Event::Repelled {
-                    ship: id,
-                    pos: origin,
-                });
+                // Pushes from where the ship is at the end of the tick, as the
+                // shots do (see `World::step_ship`).
+                launched = Some(weapon(RemoteWeaponKind::Repel, 0, false));
             }
             Shot::Burst => {
                 self.ships[index].items.bursts -= 1;
@@ -551,10 +547,7 @@ impl World {
                 pr.shrap_level = w.shrap_level.min(3);
                 pr.shrap_bouncing = w.shrap_bouncing;
                 // Seeded with the level the report gives, a thor's too.
-                let made = pr.level;
-                pr.level = level;
-                pr.rng_seed = shrap_seed(pr);
-                pr.level = made;
+                pr.rng_seed = shrap_seed_at(pr, pr.pos.pixels(), level);
             }
             RemoteWeaponKind::Burst => {
                 let count = s.burst_shrapnel.max(1) as i64;
@@ -1046,11 +1039,18 @@ impl World {
                 let p = at.pixels();
                 for k in 0..self.ships.len() {
                     let ship = &self.ships[k];
-                    let r = self.settings.ships[ship.kind as usize].radius_pixels();
+                    let r = self.settings.ships[ship.kind as usize % 8].radius_pixels();
                     let sp = ship.pos.pixels();
                     let touching = ship.id == target
                         || boxes_overlap(sp.x, sp.y, r, p.x, p.y, WEAPON_HIT_RADIUS);
-                    if !ship.takes_damage || ship.freq == pr.freq || !touching {
+                    // Only a ship that will take the damage draws a random
+                    // number for it.
+                    if !ship.takes_damage
+                        || !ship.is_alive()
+                        || ship.freq == pr.freq
+                        || !touching
+                        || self.map.tile_at_pixel(sp.x, sp.y) == tile::SAFE
+                    {
                         continue;
                     }
                     let id = ship.id;
@@ -1282,16 +1282,12 @@ pub(crate) fn volley_hit(pr: &Projectile, target: Option<u16>, hit: &mut Vec<u32
 }
 
 /// Seed for a bomb's shrapnel spread, from its launch state (so every client that saw
-/// the same weapon packet sprays the same shrapnel).
-pub(crate) fn shrap_seed(pr: &Projectile) -> u32 {
-    shrap_seed_at(pr, pr.pos.pixels())
-}
-
-/// [`shrap_seed`] with the bomb fired from `p` rather than where it is.
-pub(crate) fn shrap_seed_at(pr: &Projectile, p: Vec2<i32>) -> u32 {
+/// the same weapon packet sprays the same shrapnel): fired from `p` at `level` (a
+/// thor's level is the report's, though the thor itself is made at level 0).
+pub(crate) fn shrap_seed_at(pr: &Projectile, p: Vec2<i32>, level: u8) -> u32 {
     let v = pr.vel.to_wire();
     (pr.shrap as u32)
-        .wrapping_add(pr.level as u32)
+        .wrapping_add(level as u32)
         .wrapping_add((p.x as u32).wrapping_mul(1000))
         .wrapping_add((p.y as u32).wrapping_mul(1000))
         .wrapping_add(v.x as u32)

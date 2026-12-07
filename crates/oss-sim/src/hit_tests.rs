@@ -9,7 +9,7 @@
 //! and the weapon's outside. So a shot `dx` whole pixels from a ship's centre
 //! touches it when `-(r + 3) <= dx <= r + 4`, on both axes.
 
-use crate::fixed::POS_SCALE;
+use crate::fixed::{ENERGY_SCALE, POS_SCALE};
 use crate::*;
 
 /// Stock settings without spawn prizes or random damage.
@@ -797,4 +797,119 @@ fn a_shooter_on_a_safe_tile_loses_its_shots() {
     w.ships[me].pos = Pos::from_pixels(500 * 16 + 8, 500 * 16 + 8);
     w.step(&[ShipInput::default()]);
     assert!(w.projectiles.is_empty());
+}
+
+/// Two shots that are not one volley touch a ship on the same tick and the
+/// first kills it: the second flies on, as it would past any dead ship.
+#[test]
+fn a_shot_flies_on_past_a_ship_killed_on_the_same_tick() {
+    let mut w = world(bare());
+    let me = w.add_ship(1, 0, 1);
+    w.ships[me].pos = Pos::from_pixels(8012, 8000);
+    w.ships[me].energy = 10 * ENERGY_SCALE;
+    let end = w.tick.wrapping_add(100);
+    for owner in [8, 9] {
+        let mut pr = w.new_projectile(
+            owner,
+            0,
+            ProjectileKind::Bullet,
+            0,
+            Pos::from_pixels(8006, 8000),
+            Vel::default(),
+            end,
+        );
+        pr.spawn_tick = w.tick.wrapping_sub(1);
+        w.projectiles.push(pr);
+    }
+    let ev = w.step(&[ShipInput::default()]);
+    let kills = ev
+        .iter()
+        .filter(|e| matches!(e, Event::ShipKilled { ship: 1, .. }))
+        .count();
+    assert_eq!(kills, 1);
+    assert_eq!(w.projectiles.len(), 1, "the second shot is still in flight");
+}
+
+/// A player who leaves takes every shot of theirs still in flight with them.
+#[test]
+fn a_player_who_leaves_takes_their_shots() {
+    let mut w = world(bare());
+    let shooter = w.add_remote_ship(5, 0, 0);
+    w.add_remote_ship(6, 0, 0);
+    let st = RemoteState {
+        x: 8000,
+        y: 8000,
+        ..Default::default()
+    };
+    let gun = RemoteWeapon {
+        kind: RemoteWeaponKind::Bullet,
+        level: 0,
+        alternate: false,
+        shrap: 0,
+        shrap_level: 0,
+        shrap_bouncing: false,
+    };
+    w.fire_remote(shooter, &st, 0, gun, &mut Vec::new());
+    let other = w.ship_index(6).unwrap();
+    w.fire_remote(other, &st, 0, gun, &mut Vec::new());
+    assert_eq!(w.projectiles.len(), 2);
+    w.remove_ship(5);
+    assert!(w.projectiles.iter().all(|p| p.owner == 6));
+    w.clear_weapons(6);
+    assert!(w.projectiles.is_empty());
+}
+
+/// A thor's shrapnel seed takes the report's level however late the report is.
+#[test]
+fn a_late_thor_is_seeded_with_its_reported_level() {
+    let seed = |late: u32| {
+        let mut w = world(bare());
+        let r = w.add_remote_ship(5, 0, 0);
+        let st = RemoteState {
+            x: 8000,
+            y: 8000,
+            x_speed: 1500,
+            direction: 10,
+            ..Default::default()
+        };
+        let thor = RemoteWeapon {
+            kind: RemoteWeaponKind::Thor,
+            level: 2,
+            alternate: false,
+            shrap: 3,
+            shrap_level: 1,
+            shrap_bouncing: false,
+        };
+        for _ in 0..late {
+            w.step(&[]);
+        }
+        w.fire_remote(r, &st, late, thor, &mut Vec::new());
+        w.projectiles[0].rng_seed
+    };
+    assert_eq!(seed(5), seed(0));
+}
+
+/// Your repel pushes from where your report puts you, where every other client
+/// centres it.
+#[test]
+fn your_repel_is_where_your_report_says() {
+    let mut w = world(bare());
+    let me = w.add_ship(1, 0, 0);
+    w.ships[me].pos = Pos::from_pixels(8000, 8000);
+    w.ships[me].vel = Vel::from_wire(3000, 0);
+    w.ships[me].items.repels = 1;
+    let ev = w.step(&[ShipInput {
+        repel: true,
+        ..Default::default()
+    }]);
+    let at = ev
+        .iter()
+        .find_map(|e| match *e {
+            Event::Repelled { pos, .. } => Some(pos.pixels()),
+            _ => None,
+        })
+        .expect("repelled");
+    let report = report_of(&w.ships[me]);
+    assert_eq!((at.x, at.y), (report.x, report.y));
+    assert_ne!(at.x, 8000, "the ship moved this tick");
 }

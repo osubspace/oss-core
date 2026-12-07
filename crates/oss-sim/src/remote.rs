@@ -112,6 +112,15 @@ impl World {
 
     pub fn remove_ship(&mut self, id: u16) {
         self.ships.retain(|s| s.id != id);
+        self.clear_weapons(id);
+    }
+
+    /// Takes away every weapon of player `id` still in flight, as the original
+    /// client does when a player leaves or changes ship or freq (nullspace
+    /// `WeaponManager::ClearWeapons`, MIT): a shot keeps the freq it was fired
+    /// on, so one left behind would hit its owner's new team.
+    pub fn clear_weapons(&mut self, id: u16) {
+        self.projectiles.retain(|p| p.owner != id);
     }
 
     /// Places a remote ship from a position report; `age_ticks` is how old the report
@@ -359,7 +368,7 @@ impl World {
             if let Some(pr) = self.projectiles.get_mut(i).filter(|p| p.id == pid)
                 && pr.is_bomb_like()
             {
-                pr.rng_seed = shrap_seed_at(pr, at);
+                pr.rng_seed = shrap_seed_at(pr, at, w.level);
             }
         }
         self.end_volleys(&hit_volleys, events);
