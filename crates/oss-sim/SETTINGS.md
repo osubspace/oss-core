@@ -4,7 +4,7 @@ Generated from `crates/oss-sim/src/coverage.rs` by its tests (`OSS_UPDATE_SETTIN
 
 | Read | Client code | Server only | Not yet | Not settings |
 |---|---|---|---|---|
-| 178 | 25 | 8 | 18 | 9 |
+| 178 | 27 | 6 | 18 | 9 |
 
 ## Not used yet
 
@@ -36,8 +36,6 @@ Generated from `crates/oss-sim/src/coverage.rs` by its tests (`OSS_UPDATE_SETTIN
 | `Kill:MaxBonus` | kill points are scored by the server |
 | `Kill:MaxPenalty` | kill points are scored by the server |
 | `Kill:RewardBase` | kill points are scored by the server |
-| `Ship:AttachBounty` | the server checks the bounty needed to attach |
-| `Ship:TurretLimit` | the server checks the turret count |
 | `Team:MaxFrequency` | the server enforces team limits |
 | `Team:MaxPerPrivateTeam` | the server enforces team limits |
 | `Team:MaxPerTeam` | the server enforces team limits |
@@ -141,6 +139,7 @@ Generated from `crates/oss-sim/src/coverage.rs` by its tests (`OSS_UPDATE_SETTIN
 | `Ship:AfterburnerEnergy` | `afterburner_energy` |
 | `Ship:AntiWarpEnergy` | `anti_warp_energy` |
 | `Ship:AntiWarpStatus` | `anti_warp_status` |
+| `Ship:AttachBounty` | `attach_bounty()` in `crates/oss-client/src/game/sandbox/turrets.rs` |
 | `Ship:BombBounceCount` | `bomb_bounce_count` |
 | `Ship:BombFireDelay` | `bomb_fire_delay` |
 | `Ship:BombFireEnergy` | `bomb_fire_energy` |
@@ -211,6 +210,7 @@ Generated from `crates/oss-sim/src/coverage.rs` by its tests (`OSS_UPDATE_SETTIN
 | `Ship:StealthStatus` | `stealth_status` |
 | `Ship:SuperTime` | `super_time` |
 | `Ship:ThorMax` | `thor_max` |
+| `Ship:TurretLimit` | `turret_limit()` in `crates/oss-client/src/game/sandbox/turrets.rs` |
 | `Ship:TurretSpeedPenalty` | `turret_speed_penalty` |
 | `Ship:TurretThrustPenalty` | `turret_thrust_penalty` |
 | `Ship:UpgradeEnergy` | `upgrade_energy` |

@@ -319,7 +319,10 @@ pub const COVERAGE: &[(&str, Use)] = &[
     ("Ship:AntiWarpStatus", Use::Read("anti_warp_status")),
     (
         "Ship:AttachBounty",
-        Use::Server("the server checks the bounty needed to attach"),
+        Use::Client(
+            "crates/oss-client/src/game/sandbox/turrets.rs",
+            "attach_bounty()",
+        ),
     ),
     ("Ship:BombBounceCount", Use::Read("bomb_bounce_count")),
     ("Ship:BombFireDelay", Use::Read("bomb_fire_delay")),
@@ -405,7 +408,10 @@ pub const COVERAGE: &[(&str, Use)] = &[
     ("Ship:ThorMax", Use::Read("thor_max")),
     (
         "Ship:TurretLimit",
-        Use::Server("the server checks the turret count"),
+        Use::Client(
+            "crates/oss-client/src/game/sandbox/turrets.rs",
+            "turret_limit()",
+        ),
     ),
     ("Ship:TurretSpeedPenalty", Use::Read("turret_speed_penalty")),
     (
